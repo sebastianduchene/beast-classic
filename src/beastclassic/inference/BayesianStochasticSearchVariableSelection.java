@@ -2,6 +2,7 @@ package beastclassic.inference;
 
 import beast.base.inference.CalculationNode;
 import beast.base.core.Description;
+import beast.base.core.Function;
 import beast.base.core.Input;
 import beast.base.inference.parameter.Parameter;
 import beast.base.inference.parameter.RealParameter;
@@ -75,6 +76,25 @@ public interface BayesianStochasticSearchVariableSelection {
         }
         public static double getScalar() {
             return defaultExpectedMutations;
+        }
+
+        /**
+         * Strong-connectivity test of {@link #isStronglyConnected(Double[], int, boolean)} for an
+         * indicator parameter of any type: a BooleanParameter (as written by BEAUti), or an
+         * IntegerParameter / RealParameter holding 0/1 values. getArrayValue() returns 1.0 for
+         * true and 0.0 for false, which is what hasEdge() tests for.
+         *
+         * @param indicators rate indicators, in the order the substitution model uses them
+         * @param dim        number of states
+         * @param reversible true if there is one indicator per pair of states (symmetric model),
+         *                   false if there is one per ordered pair (asymmetric model)
+         */
+        public static boolean isStronglyConnected(Function indicators, int dim, boolean reversible) {
+            Double[] values = new Double[indicators.getDimension()];
+            for (int i = 0; i < values.length; i++) {
+                values[i] = indicators.getArrayValue(i);
+            }
+            return isStronglyConnected(values, dim, reversible);
         }
 
         /* Determines if the graph is strongly connected, such that there exists

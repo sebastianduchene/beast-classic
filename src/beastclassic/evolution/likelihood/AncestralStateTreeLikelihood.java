@@ -25,6 +25,7 @@ import beast.base.evolution.tree.TreeInterface;
 import beast.base.util.Randomizer;
 import beastclassic.evolution.tree.TreeTrait;
 import beastclassic.evolution.tree.TreeTraitProvider;
+import beastclassic.inference.BayesianStochasticSearchVariableSelection;
 
 /**
  * @author Marc A. Suchard
@@ -44,6 +45,16 @@ public class AncestralStateTreeLikelihood extends TreeLikelihood implements Tree
     
 	public Input<List<LeafTrait>> leafTriatsInput = new Input<List<LeafTrait>>("leaftrait", "list of leaf traits",
 			new ArrayList<LeafTrait>());
+
+    public Input<Boolean> rejectInvalidRateMatrixInput = new Input<Boolean>("rejectInvalidRateMatrix",
+            "if the substitution model uses BSSVS rate indicators, return a log likelihood of -infinity for "
+            + "rate/indicator configurations that are not strongly connected (some state cannot reach some other "
+            + "state, e.g. a state with no outgoing rate) or are numerically ill-conditioned, as BEAST 1 / BEAST X do. "
+            + "Such states are then always rejected, which also stops the ancestral state sampler from failing on them "
+            + "(default true)", true);
+
+    /** substitution model, if it uses BSSVS indicators and the check is switched on; null otherwise **/
+    private BayesianStochasticSearchVariableSelection bssvsModel = null;
 
 	int[][] storedTipStates;
 
@@ -97,6 +108,13 @@ public class AncestralStateTreeLikelihood extends TreeLikelihood implements Tree
 	    	}
     	}
     	
+        if (rejectInvalidRateMatrixInput.get() && siteModelInput.get() instanceof SiteModel.Base) {
+            SubstitutionModel substModel = ((SiteModel.Base) siteModelInput.get()).substModelInput.get();
+            if (substModel instanceof BayesianStochasticSearchVariableSelection) {
+                bssvsModel = (BayesianStochasticSearchVariableSelection) substModel;
+            }
+        }
+
         this.tag = tagInput.get();
         TreeInterface treeModel = treeInput.get();
         patternCount = dataInput.get().getPatternCount();
@@ -358,6 +376,18 @@ public class AncestralStateTreeLikelihood extends TreeLikelihood implements Tree
     @Override
     public double calculateLogP() {
         areStatesRedrawn = false;
+
+        // Reject rate/indicator configurations that do not define an irreducible, well-conditioned
+        // CTMC before touching the partials. Such a state is never accepted by the MCMC, so the
+        // ancestral states are only ever drawn for valid states. Without this, a state with an
+        // absorbing location could be accepted, and redrawAncestralStates() could then meet a node
+        // whose conditional probabilities are all 0 ("randomChoiceUnnormalized falls through").
+        if (bssvsModel != null && !bssvsModel.validState()) {
+            logP = Double.NEGATIVE_INFINITY;
+            likelihoodKnown = false;
+            return logP;
+        }
+
         double marginalLogLikelihood = super.calculateLogP();
         likelihoodKnown = true;
 

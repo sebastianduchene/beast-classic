@@ -91,8 +91,31 @@ public class SVSGeneralSubstitutionModel extends ComplexSubstitutionModel implem
         return rateIndicator;
     }
 
+    /**
+     * Returns true if the current rates and indicators define a usable continuous-time Markov
+     * chain, and false otherwise. Two conditions, both required:
+     * <ol>
+     * <li>Structural: the graph whose edges are the switched-on rates is strongly connected,
+     *     i.e. every state can be reached from every other state. With an asymmetric matrix,
+     *     a state whose outgoing indicators are all false is absorbing and fails this test;
+     *     with a symmetric matrix the test reduces to ordinary connectivity.</li>
+     * <li>Numerical: the rule BEAST 1 / BEAST X apply in ComplexSubstitutionModel.getLogLikelihood():
+     *     every entry of the transition probability matrix for one expected substitution lies
+     *     in [1e-20, 1) (see {@link Utils#connectedAndWellConditioned(double[])}).</li>
+     * </ol>
+     * The previous implementation, {@code !updateMatrix || connectedAndWellConditioned(...)},
+     * returned true whenever the matrix had already been set up, and nothing called it.
+     * AncestralStateTreeLikelihood now calls this before computing the likelihood.
+     */
+    @Override
     public boolean validState() {
-        return !updateMatrix || Utils.connectedAndWellConditioned(probability,this);
+        if (!Utils.isStronglyConnected(rateIndicator, nrOfStates, isSymmetricInput.get())) {
+            return false;
+        }
+        if (probability == null) {
+            probability = new double[nrOfStates * nrOfStates];
+        }
+        return Utils.connectedAndWellConditioned(probability, this);
     }
 
 
