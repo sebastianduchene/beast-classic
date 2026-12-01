@@ -254,8 +254,18 @@ public class AncestralStateTreeLikelihood extends TreeLikelihood implements Tree
 
         storedAreStatesRedrawn = areStatesRedrawn;
         storedJointLogLikelihood = jointLogLikelihood;
-        
-        
+        storedLikelihoodKnown = likelihoodKnown;
+
+        // TreeLikelihood.store() saves the likelihood core's partials but not m_fRootPartials,
+        // from which traverseSample() draws the root state. Without this, after a rejected
+        // proposal the root state would be drawn from the rejected proposal's root partials.
+        if (m_fRootPartials != null) {
+            if (storedRootPartials == null || storedRootPartials.length != m_fRootPartials.length) {
+                storedRootPartials = new double[m_fRootPartials.length];
+            }
+            System.arraycopy(m_fRootPartials, 0, storedRootPartials, 0, m_fRootPartials.length);
+        }
+
         // deal with ambiguous tips
         if (leafNr != null) {
 			for (int i = 0; i < leafNr.length; i++) {
@@ -276,7 +286,15 @@ public class AncestralStateTreeLikelihood extends TreeLikelihood implements Tree
 
         areStatesRedrawn = storedAreStatesRedrawn;
         jointLogLikelihood = storedJointLogLikelihood;
-        
+        likelihoodKnown = storedLikelihoodKnown;
+
+        // see store(): bring the root partials back to those of the restored state
+        if (storedRootPartials != null && m_fRootPartials != null) {
+            double[] tmpRoot = m_fRootPartials;
+            m_fRootPartials = storedRootPartials;
+            storedRootPartials = tmpRoot;
+        }
+
         // deal with ambiguous tips
         if (leafNr != null) {
 			for (int i = 0; i < leafNr.length; i++) {
@@ -435,6 +453,27 @@ public class AncestralStateTreeLikelihood extends TreeLikelihood implements Tree
         return sb.toString();
     }
 
+    /** true if, for every pattern, root partials x frequencies are finite and not all zero **/
+    private boolean rootPartialsUsable(double[] rootPartials, double[] rootFrequencies) {
+        if (rootPartials == null) {
+            return false;
+        }
+        for (int j = 0; j < patternCount; j++) {
+            double sum = 0;
+            for (int i = 0; i < stateCount; i++) {
+                double p = rootPartials[j * stateCount + i] * rootFrequencies[i];
+                if (!(p >= 0) || Double.isInfinite(p)) {
+                    return false; // NaN, negative or infinite
+                }
+                sum += p;
+            }
+            if (!(sum > 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private int drawChoice(double[] measure) {
         if (useMAP) {
             double max = measure[0];
@@ -489,12 +528,19 @@ public class AncestralStateTreeLikelihood extends TreeLikelihood implements Tree
 
             if (parent == null) {
 
-                double[] rootPartials = m_fRootPartials;
-
                 double[] rootFrequencies = substitutionModel.getFrequencies();
                 if (rootFrequenciesInput.get() != null) {
                     rootFrequencies = rootFrequenciesInput.get().getFreqs();
                 }
+
+                // The root is the first node visited, so if its partials cannot be sampled from
+                // (NaN, or zero for every state) we can still recompute all partials from scratch
+                // for the current state before anything has been drawn.
+                if (beagle == null && !rootPartialsUsable(m_fRootPartials, rootFrequencies)) {
+                    hasDirt = Tree.IS_FILTHY;
+                    super.calculateLogP();
+                }
+                double[] rootPartials = m_fRootPartials;
 
                 // This is the root node
                 for (int j = 0; j < patternCount; j++) {
@@ -510,9 +556,13 @@ public class AncestralStateTreeLikelihood extends TreeLikelihood implements Tree
                     try {
                         state[j] = drawChoice(conditionalProbabilities);
                     } catch (Error e) {
-                        System.err.println(e.toString());
-                        System.err.println("Please report error to Marc");
-                        state[j] = 0;
+                        // Previously the root silently fell back to state 0, which wrote a wrong
+                        // root state into the logged trees. Fail instead, as internal nodes do.
+                        throw new RuntimeException("AncestralStateTreeLikelihood(" + getID()
+                                + "): cannot sample the root state for pattern " + j
+                                + "; root partials x root frequencies = "
+                                + java.util.Arrays.toString(conditionalProbabilities)
+                                + ". Not falling back to state 0, because that would log a wrong root state.", e);
                     }
                     reconstructedStates[nodeNum][j] = state[j];
 
@@ -640,4 +690,8 @@ public class AncestralStateTreeLikelihood extends TreeLikelihood implements Tree
     private double storedJointLogLikelihood;
 
     boolean likelihoodKnown = false;
+    private boolean storedLikelihoodKnown = false;
+
+    /** copy of m_fRootPartials taken in store(), swapped back in restore() **/
+    private double[] storedRootPartials = null;
 }

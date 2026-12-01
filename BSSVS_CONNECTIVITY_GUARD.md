@@ -11,6 +11,13 @@ ported the code for it, but nothing called it.
 XML files do not need to change: the check is on by default and can be switched off with
 `rejectInvalidRateMatrix="false"` on the `AncestralStateTreeLikelihood`.
 
+A second commit fixes a separate bug in the same class, found while testing the first (section
+2.4): the root partials were not stored and restored, so after a rejected proposal the root
+state of a logged tree was drawn from the **rejected** proposal's root partials. When those were
+NaN the root silently fell back to state 0 (`Please report error to Marc`); when they were finite
+the root was silently drawn from the wrong distribution. In the test below, 6.8–8.2% of logged
+trees had a different root because of this. The silent fallback to state 0 is also removed.
+
 ---
 
 ## 1. The problem
@@ -33,6 +40,7 @@ java.lang.Error: randomChoiceUnnormalized falls through -- negative components i
 
 When the same failure happens at the root, it is caught. BEAST prints `Please report error to Marc`
 and silently sets the root state to state 0, so the logged tree carries a wrong root location.
+(Most root errors turned out to have a different cause, stale root partials; see section 2.4.)
 When it happens at an internal node, there is no try/catch and BEAST stops. The JVM may stay
 alive afterwards, so a cluster job keeps "running" without sampling.
 
@@ -213,6 +221,69 @@ exactly as in BEAST 1 / BEAST X. The Poisson prior on the number of switched-on 
 renormalised over the truncated space. This does not matter for the MCMC, but Bayes factors for
 individual rates computed against the nominal Poisson prior assume the untruncated prior.
 
+### 2.4 Root partials not restored after a rejected proposal
+
+**The bug.** `traverseSample()` draws every internal node from the likelihood core's partials, but
+the root from `TreeLikelihood.m_fRootPartials`. `TreeLikelihood.store()`/`restore()` (BEAST.base
+2.7.7) store and restore the core's partials but not `m_fRootPartials`. The geography likelihood
+runs on the Java core (`useJava` is true by default), so this is the path used. In an MCMC step:
+
+1. A proposal changes the tree, the location rates or the indicators.
+2. `calculateLogP()` overwrites `m_fRootPartials` with the proposal's root partials.
+3. The proposal is rejected. `restore()` swaps the core's partials back, but `m_fRootPartials`
+   keeps the rejected values, and `likelihoodKnown` stays `true`.
+4. At the next log, `TreeWithTraitLogger` calls `getStatesForNode()`. The likelihood counts as
+   known, so nothing is recalculated, and `redrawAncestralStates()` draws the root from the
+   rejected proposal's partials and the rest of the tree, correctly, from the core.
+
+If the rejected partials are NaN (for example from an invalid BSSVS matrix), the draw fails and the
+`catch` block prints `Please report error to Marc` and uses state 0. If they are finite, the root
+is drawn from the wrong distribution and nothing is printed. This is why the errors only ever hit
+the root, and why the guard of sections 2.1–2.3 removed the NaN cases (invalid proposals no longer
+compute partials) but not the finite ones.
+
+**The fix** (`AncestralStateTreeLikelihood.java`). `store()` copies the root partials and
+`likelihoodKnown`; `restore()` swaps them back:
+
+```java
+    // in store()
+        storedLikelihoodKnown = likelihoodKnown;
+        if (m_fRootPartials != null) {
+            if (storedRootPartials == null || storedRootPartials.length != m_fRootPartials.length) {
+                storedRootPartials = new double[m_fRootPartials.length];
+            }
+            System.arraycopy(m_fRootPartials, 0, storedRootPartials, 0, m_fRootPartials.length);
+        }
+
+    // in restore()
+        likelihoodKnown = storedLikelihoodKnown;
+        if (storedRootPartials != null && m_fRootPartials != null) {
+            double[] tmpRoot = m_fRootPartials;
+            m_fRootPartials = storedRootPartials;
+            storedRootPartials = tmpRoot;
+        }
+```
+
+`store()` runs after the proposal but before `calculateLogP()` (`MCMC.doLoop()` calls
+`storeCalculationNodes()` after `proposal()`), so it saves the root partials of the current state.
+
+**No more silent fallback.** At the root, which is the first node visited, the partials are checked
+before drawing. If, for some pattern, root partials × root frequencies contain NaN, a negative or
+infinite value, or are all zero, every partial is recomputed for the current state and the draw
+goes ahead:
+
+```java
+                if (beagle == null && !rootPartialsUsable(m_fRootPartials, rootFrequencies)) {
+                    hasDirt = Tree.IS_FILTHY;
+                    super.calculateLogP();
+                }
+```
+
+If the draw still fails, it throws an exception that reports the root partials, as a failure at an
+internal node already did, instead of printing `Please report error to Marc` and using state 0.
+After the store/restore fix this should not happen; if it does, a wrong root state is no longer
+written to the trees without notice.
+
 ---
 
 ## 3. Tests
@@ -233,10 +304,29 @@ individual rates computed against the nominal Poisson prior assume the untruncat
 | `testAbsorbingStateIsInvalidAfterMatrixWasComputed` | absorbing, P(t) already computed | invalid |
 | `testValidStateFollowsIndicatorChanges` | switch indicators off and on again | follows |
 
-* **Patched:** 8 of 8 pass.
-* **Unpatched v1.6.4:** `testAbsorbingStateIsInvalidAfterMatrixWasComputed` fails, because the old
-  `validState()` returned `true` once the matrix had been set up. The other seven pass on the old
-  code too; they check that the new method is correct, not that it differs.
+On unpatched v1.6.4, `testAbsorbingStateIsInvalidAfterMatrixWasComputed` fails, because the old
+`validState()` returned `true` once the matrix had been set up. The other seven pass on the old
+code too; they check that the new method is correct, not that it differs.
+
+`src/test/beast/evolution/likelihood/AncestralStateRootRestoreTest.java` (section 2.4; 4 taxa,
+1 nucleotide site, Jukes-Cantor, strict clock):
+
+| Test | What it does | Expected |
+|---|---|---|
+| `testRootPartialsRestoredAfterRejectedProposal` | replays one rejected MCMC step in `MCMC.doLoop()` order (a minimal operator changes the clock rate from 1 to 20) | root partials equal those before the step; logP unchanged |
+| `testRootStateDrawnFromRestoredPartials` | after a rejected step, sets the root partials to NaN and redraws | partials recomputed, no NaN |
+
+Running the tests outside the BEAST launcher needs `launcher.jar` on the classpath, and the test
+registers the nucleotide data type itself (`BEASTClassLoader.addService`).
+
+| | validState tests (8) | root tests (2) |
+|---|---|---|
+| original 1.6.4 | 7 of 8 | 0 of 2 |
+| connectivity guard only (`51253db`) | 8 of 8 | 0 of 2 |
+| guard + root fix | **8 of 8** | **2 of 2** |
+
+On the old code, the root partials after the rejected step were those of the rejected rate
+(nearly uniform) instead of those of the restored state.
 
 ### 3.2 Integration test
 
@@ -272,6 +362,42 @@ unpatched runs on the same, shared machine. There was no measurable cost: the ch
 depth-first search over K states plus one K×K matrix exponential that reuses the cached
 eigendecomposition.
 
+### 3.3 Integration test: symmetric matrix and root partials
+
+The same analysis with a **symmetric** matrix and 6 locations (99 taxa; the single-tip location
+dropped), every sequence replaced by `N`, 5 seeds (30001–30005), 10M states each, BEAST 2.7.7.
+Trait trees logged every 10,000 states; 4,505 trees after 1M burn-in.
+
+| Build | Crashed | `report to Marc` | Trait trees that differ from the fixed build |
+|---|---|---|---|
+| original 1.6.4 | 0 | **99** (18–22 per run) | **370 (8.2%)** |
+| guard only (`51253db`) | 0 | 0 | **306 (6.8%)** |
+| root fix only (`rejectInvalidRateMatrix="false"`) | 0 | **0** | — |
+| guard + root fix | 0 | **0** | — |
+
+* **The root fix alone removes every root error,** even with the guard off, so invalid matrices are
+  still accepted. Stale root partials are the cause of the errors in the symmetric model.
+* **Exact comparison.** With the same seed, the root fix does not change the chain: the trace logs
+  of "original" and "root fix only", and of "guard only" and "guard + root fix", are identical value
+  for value. Only the logged trait trees differ. The last column counts the trees whose
+  reconstruction differs, which is the number of logged trees whose root was drawn from a rejected
+  proposal's partials. Only 99 of the 370 were flagged by an error message.
+* **Root location**, share of the 4,505 trees:
+
+  | | Africa | Asia | Caribbean | North America | Oceania | South America |
+  |---|---|---|---|---|---|---|
+  | original 1.6.4 | 0.071 | 0.622 | 0.169 | 0.048 | 0.031 | 0.059 |
+  | guard only | 0.054 | 0.639 | 0.163 | 0.058 | 0.029 | 0.056 |
+  | root fix only | 0.048 | 0.651 | 0.170 | 0.048 | 0.026 | 0.057 |
+  | guard + root fix | 0.050 | 0.653 | 0.164 | 0.055 | 0.023 | 0.053 |
+
+  State 0 (Africa) is over-represented in the original build by the fallback. Rows on either side of
+  the guard come from different chains, so they differ by Monte Carlo error as well.
+* No sampled state was disconnected in any symmetric run, and the states at the 99 errors had
+  ordinary transition matrices: the errors did not come from the current state.
+* **Speed:** 4.0–4.3 min per million states for the fixed builds, against 4.5–4.9 for the original
+  in the earlier run (both 10 runs in parallel on 12 cores).
+
 ---
 
 ## 4. Building and installing for BEAST 2.7.x
@@ -296,13 +422,15 @@ The full ant build (`build.xml`) expects a beast2 source tree in `../beast2`.
 
 ## 5. Not addressed here
 
-* **Root fallback.** `traverseSample()` still catches a failed draw at the root, prints
-  `Please report error to Marc`, and uses state 0. This patch removes the trigger found here (no
-  root errors in the patched runs), but the fallback itself still hides errors silently.
-* **NaN root partials with a symmetric matrix.** Five runs of a symmetric BSSVS version of the
-  same analysis (unpatched, with sequences) did not crash, but each logged 10–16 root errors with
-  all-NaN root partials. They have not yet been tested with this patch, and the cause is not
-  established.
+* **BEAGLE path.** With `useJava="false"` and BEAGLE available, the root is read from BEAGLE's
+  buffers, which are restored correctly; the usability check and recompute in section 2.4 are
+  skipped there. That path has not been tested, and it copies all patterns' partials into a
+  one-pattern array, which only works for a single pattern.
+* **Real sequences.** All integration tests replaced the sequences by `N`. Both failures reproduce
+  that way, but no patched run with the real alignment has been done yet.
+* **The bug in `TreeLikelihood`.** `m_fRootPartials` is not stored and restored in BEAST.base
+  itself either. It only matters to code that reads it after a rejected proposal, as this class
+  does, so it is fixed here rather than in BEAST.base.
 * **BEAST 3.** `master` has been migrated to BEAST 3 (Java 25, Maven, BEAST.base 2.8). The same
   change applies to its `AncestralStateTreeLikelihood` and `SVSGeneralSubstitutionModel`, but it
   has not been ported or tested there.
